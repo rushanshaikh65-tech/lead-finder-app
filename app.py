@@ -1,3 +1,4 @@
+import ipaddress, socket
 import os, re, io, sqlite3, threading, uuid, urllib.robotparser
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urljoin
@@ -9,6 +10,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 15_000_000
 DB = os.getenv("DATABASE_PATH", "leads.db")
 # Remove a stray "\n" typed or copied into .env
 UA = os.getenv("APP_USER_AGENT", "AcademicLeadFinder/1.0 (academic project)").replace("\\n", "").strip()
@@ -52,7 +54,7 @@ def geocode(region):
     if not data: raise RuntimeError("Location not found. Try 'Vadodara, Gujarat, India'.")
     return data[0]["boundingbox"], data[0].get("display_name",region)
 
-def get_businesses(bbox,categories):
+def build_query(bbox,categories):
     south,north,west,east=map(float,bbox)
     # OpenStreetMap tag used for each business type
     tags={"shop":['["shop"]'],"restaurant":['["amenity"="restaurant"]'],"cafe":['["amenity"="cafe"]'],
@@ -65,26 +67,28 @@ def get_businesses(bbox,categories):
         if c.startswith("match:"):
             wanted += [f'["{key}"~"{c[6:]}"]' for key in ("amenity","shop","office","tourism","leisure","healthcare","craft")]
     parts="".join(f'nwr{t}["name"]({south},{west},{north},{east});' for t in wanted)
-    q=f'[out:json][timeout:60];({parts});out center tags;'
-    errors=[]
-    for url in OVERPASS_URLS:
-        try:
-            r=requests.post(url,data={"data":q},headers={"User-Agent":UA},timeout=90)
-            r.raise_for_status()
-            data=r.json()
-            if not data.get("elements") and data.get("remark"): raise RuntimeError(data["remark"])
-            return data.get("elements",[])
-        except Exception as e:
-            print("Map server failed:",url,e)
-            errors.append(f"{urlparse(url).netloc}: {e}")
-    raise RuntimeError("Map servers are busy or refused the request. Wait a few minutes. "+" | ".join(errors))
+    return f'[out:json][timeout:60];({parts});out center tags;'
+
+def public_url(url):
+    p=urlparse(url)
+    if p.scheme not in ("http","https") or not p.hostname: return False
+    try: return all(ipaddress.ip_address(a[4][0].split("%")[0]).is_global for a in socket.getaddrinfo(p.hostname,None))
+    except (OSError,ValueError): return False
+
+def safe_get(url,**kw):
+    for _ in range(5):
+        if not public_url(url): raise requests.RequestException("Address not allowed")
+        r=requests.get(url,allow_redirects=False,**kw)
+        if r.status_code not in (301,302,303,307,308): return r
+        url=urljoin(url,r.headers.get("Location",""))
+    raise requests.RequestException("Too many redirects")
 
 def permitted_contact_pages(site):
     p=urlparse(site)
     if p.scheme not in ("http","https") or not p.netloc: return []
     rp=urllib.robotparser.RobotFileParser()
     try:
-        rr=requests.get(f"{p.scheme}://{p.netloc}/robots.txt",headers={"User-Agent":UA},timeout=8)
+        rr=safe_get(f"{p.scheme}://{p.netloc}/robots.txt",headers={"User-Agent":UA},timeout=8)
         if rr.status_code in (401,403): return []
         rp.parse(rr.text.splitlines() if rr.status_code==200 else ["User-agent: *","Allow: /"])
     except requests.RequestException: return []
@@ -116,7 +120,7 @@ def public_contacts(site, tagged_email=""):
         if url in seen: continue
         seen.add(url)
         try:
-            r = requests.get(url, headers={"User-Agent": UA}, timeout=8)
+            r = safe_get(url, headers={"User-Agent": UA}, timeout=8)
             if r.status_code != 200 or "text/html" not in r.headers.get("Content-Type", "").lower(): continue
             soup = BeautifulSoup(r.text[:800000], "html.parser")
             before = len(found) + len(phones)
@@ -146,7 +150,7 @@ def permitted_contact_pages_cache(link):
     p = urlparse(link)
     rp = urllib.robotparser.RobotFileParser()
     try:
-        rr = requests.get(f"{p.scheme}://{p.netloc}/robots.txt", headers={"User-Agent": UA}, timeout=8)
+        rr = safe_get(f"{p.scheme}://{p.netloc}/robots.txt", headers={"User-Agent": UA}, timeout=8)
         if rr.status_code in (401, 403): return []
         rp.parse(rr.text.splitlines() if rr.status_code == 200 else [])
         return [link] if rp.can_fetch(UA, link) else []
@@ -171,10 +175,8 @@ def check_business(item,region):
       "email_status":"Public email found" if emails else "Not found",
       "osm_type":osm_type,"osm_id":osm_id,"collected_at":datetime.now(timezone.utc).isoformat()}
 
-def run_job(jid,keyword,region,limit):
+def run_job(jid,keyword,actual_region,limit,elements):
     try:
-        bbox,actual_region=geocode(region)
-        elements=get_businesses(bbox,categories_for(keyword))
         unique={(i.get("type"),i.get("id")):i for i in elements if i.get("tags",{}).get("name")}
         contact_keys=("email","contact:email","phone","contact:phone","mobile","contact:mobile","website","contact:website")
         chosen=sorted(unique.values(),key=lambda i:-sum(k in i["tags"] for k in contact_keys))[:min(limit*3,max(limit,600))]
@@ -207,7 +209,8 @@ PAGE = r'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport
 <section class="card"><h3>Responsible data use</h3><p class="muted">Source: OpenStreetMap contributors (ODbL). Follow attribution, licence and API usage policies. Email discovery checks only public website pages allowed by robots.txt. It does not access logins, guess private addresses or collect passwords. Email presence does not prove deliverability. Public community endpoints are not a production-scale lead database.</p></section></main>
 <script>
 let jobId=null;const msg=document.getElementById('msg');
-async function startSearch(){let keyword=kw.value.trim(),region=document.getElementById('region').value.trim(),limit=+document.getElementById('limit').value;if(!keyword||!region)return alert('Enter a keyword and location');go.disabled=true;state.textContent='Starting';msg.textContent='Searching public business records…';try{let r=await fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keyword,region,limit})}),d=await r.json();if(!r.ok)throw Error(d.error);jobId=d.job_id;poll()}catch(e){msg.textContent=e.message;go.disabled=false;state.textContent='Error'}}
+async function mapData(query){const servers=['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];for(const url of servers){try{const r=await fetch(url,{method:'POST',body:new URLSearchParams({data:query}),signal:AbortSignal.timeout(90000)});if(!r.ok)continue;const d=await r.json();if(d.elements&&(d.elements.length||!d.remark))return d.elements}catch(e){}}throw Error('Map servers are busy. Wait a few minutes and try again.')}
+async function startSearch(){let keyword=kw.value.trim(),region=document.getElementById('region').value.trim(),limit=+document.getElementById('limit').value;if(!keyword||!region)return alert('Enter a keyword and location');go.disabled=true;state.textContent='Starting';msg.textContent='Searching public business records…';try{let q=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keyword,region})}),m=await q.json();if(!q.ok)throw Error(m.error);let elements=await mapData(m.query);let r=await fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keyword,region:m.region,limit,elements})}),d=await r.json();if(!r.ok)throw Error(d.error);jobId=d.job_id;poll()}catch(e){msg.textContent=e.message;go.disabled=false;state.textContent='Error'}}
 async function poll(){try{let r=await fetch('/api/jobs/'+jobId),d=await r.json();count.textContent=d.processed||0;state.textContent=d.status;if(!d.status)throw Error('Server was restarted. Search again.');bar.style.width=Math.min(100,100*(d.processed||0)/(d.target||1))+'%';if(d.status==='running'){msg.textContent='Finding businesses and checking permitted public contact pages…';setTimeout(poll,2500)}else{go.disabled=false;if(d.status==='completed'){msg.textContent='Completed: '+d.found+' records found in '+d.region_resolved;loadRows()}else msg.textContent='Search failed: '+d.error}}catch(e){msg.textContent=e.message;go.disabled=false;state.textContent='Error'}}
 async function loadRows(){let d=await(await fetch('/api/jobs/'+jobId+'/leads')).json();count.textContent=d.leads.length;emails.textContent=d.leads.filter(x=>x.public_email).length;rows.innerHTML=d.leads.map(x=>'<tr><td>'+esc(x.business_name)+'</td><td>'+esc(x.category)+'</td><td>'+esc(x.public_email||'Not found')+'</td><td>'+esc(x.phone)+'</td><td>'+esc(x.address)+'</td><td>'+(x.website?'<a target="_blank" rel="noopener" href="'+esc(x.website)+'">Website</a>':'—')+'</td><td>'+esc(x.email_status)+'</td></tr>').join('');xlsx.disabled=!d.leads.length}
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -218,15 +221,33 @@ function downloadExcel(){if(jobId)location.href='/api/jobs/'+jobId+'/excel'}
 def home(): return render_template_string(PAGE)
 @app.get("/api/health")
 def health(): return jsonify({"status":"ok","provider":"OpenStreetMap / Overpass"})
+@app.post("/api/query")
+def make_query():
+    d=request.get_json(force=True); keyword=(d.get("keyword") or "").strip(); region=(d.get("region") or "").strip()
+    if not keyword or not region: return jsonify({"error":"Keyword and location are required"}),400
+    try:
+        bbox,actual=geocode(region)
+        return jsonify({"query":build_query(bbox,categories_for(keyword)),"region":actual})
+    except Exception as e:
+        return jsonify({"error":str(e)}),502
+
+def clean_elements(raw):
+    out=[]
+    for i in (raw if isinstance(raw,list) else [])[:20000]:
+        if isinstance(i,dict) and isinstance(i.get("tags"),dict) and i.get("type") in ("node","way","relation") and isinstance(i.get("id"),int):
+            out.append({"type":i["type"],"id":i["id"],"tags":{str(k):str(v)[:500] for k,v in i["tags"].items()}})
+    return out
+
 @app.post("/api/search")
 def search():
     d=request.get_json(force=True); keyword=(d.get("keyword") or "").strip(); region=(d.get("region") or "").strip()
+    elements=clean_elements(d.get("elements"))
     if not keyword or not region: return jsonify({"error":"Keyword and location are required"}),400
     try: limit=max(1,min(int(d.get("limit",250)),1000))
     except: limit=250
     jid=str(uuid.uuid4())
     with lock: jobs[jid]={"id":jid,"status":"running","processed":0,"target":limit,"found":0}
-    threading.Thread(target=run_job,args=(jid,keyword,region,limit),daemon=True).start()
+    threading.Thread(target=run_job,args=(jid,keyword,region,limit,elements),daemon=True).start()
     return jsonify({"job_id":jid})
 @app.get("/api/jobs/<jid>")
 def job_status(jid):
